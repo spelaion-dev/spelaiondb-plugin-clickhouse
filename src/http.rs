@@ -31,6 +31,11 @@ use crate::tls::Tls;
 /// the server is closing would be lost on the way. A new one is opened instead.
 const REUSE_WITHIN: Duration = Duration::from_secs(3);
 
+/// How long `prefer` waits for the server to answer its TLS greeting before it takes the port
+/// for a plain one. A server that speaks TLS answers within a round trip; one that does not
+/// either refuses at once or, sometimes, waits for more of what it took for an HTTP request.
+const PREFER_TLS_WITHIN: Duration = Duration::from_secs(3);
+
 /// The most of an error's body that is read.
 const MAX_ERROR_BODY: usize = 64 * 1024;
 
@@ -131,14 +136,26 @@ impl Endpoint {
                     .await
                     .map_err(|e| DriverError::Connection(format!("TLS: {e}"))),
                 2 => Ok(Box::new(tcp)),
-                _ => match self.tls_stream(config, tcp).await {
-                    Ok(stream) => {
+                // The handshake has a time of its own: a plain HTTP port does not always say no
+                // to it (SDB-465). ClickHouse's HTTP server reads a TLS greeting as the start of
+                // a request; some greetings, by their random bytes, read as an unfinished one,
+                // and the server then waits for the rest of it, answering nothing, until its own
+                // receive timeout. Without a time of its own, that wait took the whole connect
+                // timeout and the connection failed, about once in fifty.
+                _ => match tokio::time::timeout(
+                    PREFER_TLS_WITHIN.min(self.connect_timeout),
+                    self.tls_stream(config, tcp),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => {
                         self.preferred.store(1, Ordering::SeqCst);
                         Ok(stream)
                     }
-                    // The server does not speak TLS on this port: plain HTTP, on a new
-                    // connection (the first one heard a handshake).
-                    Err(_) => {
+                    // The server does not speak TLS on this port, or did not answer the
+                    // greeting: plain HTTP, on a new connection (the first one heard a
+                    // handshake).
+                    Ok(Err(_)) | Err(_) => {
                         self.preferred.store(2, Ordering::SeqCst);
                         Ok(Box::new(self.tcp().await?))
                     }

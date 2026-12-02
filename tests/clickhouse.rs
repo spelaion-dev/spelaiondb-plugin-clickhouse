@@ -682,6 +682,34 @@ fn ca() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testing/keys/ca.crt")
 }
 
+/// `prefer` on a plain port connects every time, and without waiting for the connect timeout
+/// (SDB-465). The server sometimes reads a TLS greeting as an unfinished HTTP request and
+/// answers nothing; before the greeting had a time of its own, about one connection in fifty
+/// waited 15 s and failed. Three hundred in a row met it on the old code every time it was
+/// tried.
+#[tokio::test]
+async fn prefer_on_a_plain_port_never_waits_for_the_connect_timeout() {
+    let Some((host, port)) = addr("SPELAION_TEST_CLICKHOUSE") else {
+        return;
+    };
+    let mut p = params(host, port);
+    p.tls = TlsMode::Prefer;
+    let mut slowest = Duration::ZERO;
+    for attempt in 1..=300 {
+        let started = Instant::now();
+        let connected = ClickhouseDriver.connect(&p).await;
+        let took = started.elapsed();
+        slowest = slowest.max(took);
+        let conn = connected.unwrap_or_else(|e| panic!("connection {attempt}: {e}"));
+        assert!(
+            took < Duration::from_secs(10),
+            "connection {attempt} took {took:?}"
+        );
+        drop(conn);
+    }
+    eprintln!("the slowest prefer connection took {slowest:?}");
+}
+
 #[tokio::test]
 async fn tls_modes_verify_as_libpq_does() {
     let Some((host, port)) = addr("SPELAION_TEST_CLICKHOUSE_HTTPS") else {
