@@ -474,10 +474,11 @@ async fn a_cancel_stops_the_statement_that_runs_and_no_later_one() {
 }
 
 /// SDB-852: a server that did not stop the statement got a new connection every 200 ms for 30 s.
-/// Here it is reached through a local port that, once the statement runs, takes every new
-/// connection (a `KILL QUERY`'s) and closes it unanswered.
+/// SDB-856: after six it got none, and the statement ran to its end. Here it is reached through a
+/// local port that, once the statement runs, takes every new connection (a `KILL QUERY`'s) and
+/// closes it unanswered, and after a while lets them through again.
 #[tokio::test]
-async fn a_server_that_does_not_stop_the_statement_is_asked_a_few_times() {
+async fn a_statement_the_first_kills_did_not_stop_is_asked_slowly_and_stopped_later() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::AsyncReadExt;
 
@@ -512,21 +513,22 @@ async fn a_server_that_does_not_stop_the_statement_is_asked_a_few_times() {
         .await
         .expect("connects through the port");
     let cancel = conn.cancel_handle();
-    let nine_seconds = "SELECT sleepEachRow(1) FROM numbers(9) SETTINGS max_block_size = 1";
-    let (_, (first, second)) = tokio::join!(run(conn.as_ref(), nine_seconds), async {
+    let a_minute = "SELECT sleepEachRow(1) FROM numbers(60) SETTINGS max_block_size = 1";
+    let started = std::time::Instant::now();
+    let (outcome, asked) = tokio::join!(run(conn.as_ref(), a_minute), async {
         tokio::time::sleep(Duration::from_millis(300)).await;
         stuck.store(true, Ordering::SeqCst);
         cancel.cancel().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(7000)).await;
-        let first = kills.load(Ordering::SeqCst);
-        // It gave up: cancelling again asks again.
-        cancel.cancel().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        (first, kills.load(Ordering::SeqCst))
+        tokio::time::sleep(Duration::from_millis(8500)).await;
+        stuck.store(false, Ordering::SeqCst);
+        kills.load(Ordering::SeqCst)
     });
-    stuck.store(false, Ordering::SeqCst);
-    assert_eq!(first, 6, "the first cancel");
-    assert!(second > first, "{second} after cancelling again");
+    assert!((4..=7).contains(&asked), "asked {asked} times");
+    assert!(
+        matches!(outcome, Err(DriverError::Cancelled)),
+        "{outcome:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(30));
 }
 
 /// SDB-359: a result nobody reads any more (an agent's read past its row cap) is stopped, and
