@@ -7,6 +7,7 @@
 //! Without the variables they are skipped with a notice, which does not count as tested.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::TryStreamExt;
@@ -470,6 +471,62 @@ async fn a_cancel_stops_the_statement_that_runs_and_no_later_one() {
     )
     .await;
     assert_eq!(rows[0][0].to_string(), "0");
+}
+
+/// SDB-852: a server that did not stop the statement got a new connection every 200 ms for 30 s.
+/// Here it is reached through a local port that, once the statement runs, takes every new
+/// connection (a `KILL QUERY`'s) and closes it unanswered.
+#[tokio::test]
+async fn a_server_that_does_not_stop_the_statement_is_asked_a_few_times() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+
+    let Some((host, port)) = addr("SPELAION_TEST_CLICKHOUSE") else {
+        return;
+    };
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let local = listener.local_addr().unwrap().port();
+    let stuck = Arc::new(AtomicBool::new(false));
+    let kills = Arc::new(AtomicUsize::new(0));
+    let (is_stuck, counted) = (stuck.clone(), kills.clone());
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            if is_stuck.load(Ordering::SeqCst) {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = client.read(&mut [0; 4096]).await;
+                continue;
+            }
+            let mut server = tokio::net::TcpStream::connect((host.as_str(), port))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    let conn = ClickhouseDriver
+        .connect(&params("127.0.0.1".into(), local))
+        .await
+        .expect("connects through the port");
+    let cancel = conn.cancel_handle();
+    let nine_seconds = "SELECT sleepEachRow(1) FROM numbers(9) SETTINGS max_block_size = 1";
+    let (_, (first, second)) = tokio::join!(run(conn.as_ref(), nine_seconds), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stuck.store(true, Ordering::SeqCst);
+        cancel.cancel().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(7000)).await;
+        let first = kills.load(Ordering::SeqCst);
+        // It gave up: cancelling again asks again.
+        cancel.cancel().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        (first, kills.load(Ordering::SeqCst))
+    });
+    stuck.store(false, Ordering::SeqCst);
+    assert_eq!(first, 6, "the first cancel");
+    assert!(second > first, "{second} after cancelling again");
 }
 
 /// SDB-359: a result nobody reads any more (an agent's read past its row cap) is stopped, and

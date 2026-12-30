@@ -10,7 +10,7 @@
 //!
 //! The session's requests go one at a time, through an actor ([`actor`]): ClickHouse refuses a
 //! second request on a session while one runs. A cancel goes on a connection of its own, as
-//! `KILL QUERY` on the running statement's `query_id`, repeated until that statement has ended
+//! `KILL QUERY` on the running statement's `query_id`, repeated a few times while it has not ended
 //! (a `KILL` that arrives before the statement is registered finds nothing). The server holds
 //! the session until it has ended a request, so every answer is read to its end before the next
 //! request goes out, even one nobody reads any more: it is killed, then drained.
@@ -58,9 +58,16 @@ const EXCEPTION_MARKER: &[u8] = b"__exception__";
 /// `session_timeout` (60 s unless the server says otherwise).
 const TOUCH_EVERY: Duration = Duration::from_secs(25);
 
-/// How often a cancel repeats its `KILL QUERY`, and for how long at most.
-const KILL_EVERY: Duration = Duration::from_millis(200);
-const KILL_FOR: Duration = Duration::from_secs(30);
+/// How long after each `KILL QUERY` a cancel sends it again. The first can arrive before the
+/// statement; a server that still runs it after the last is not asked again until someone
+/// cancels again (SpelaionDB's SDB-852).
+const KILL_AGAIN_AFTER: [Duration; 5] = [
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1600),
+    Duration::from_millis(3200),
+];
 
 /// The most a stopped statement's answer is read for, once nobody wants it.
 const ABANDONED_FOR: Duration = Duration::from_secs(10);
@@ -317,14 +324,8 @@ struct ClickhouseCancel(Arc<Cancel>);
 impl CancelHandle for ClickhouseCancel {
     async fn cancel(&self) -> Result<()> {
         let sent = self.0.sent.load(Ordering::SeqCst);
-        self.0.upto.send_if_modified(|upto| {
-            if *upto < sent {
-                *upto = sent;
-                true
-            } else {
-                false
-            }
-        });
+        // Told also when it changes nothing: a cancel that had given up asks again.
+        self.0.upto.send_modify(|upto| *upto = (*upto).max(sent));
         Ok(())
     }
 }
@@ -468,6 +469,8 @@ impl Run<'_> {
         let mut killer = Killer::new(endpoint, query_id.clone());
         let mut cancel = self.cancel.clone();
         let seq = self.seq;
+        // False once nobody can cancel any more: the connection's handles are gone.
+        let mut listening = true;
 
         // Until its headers arrive: a cancel kills it, and its answer is then the cancel.
         let response = {
@@ -476,8 +479,9 @@ impl Run<'_> {
             loop {
                 tokio::select! {
                     response = &mut send => break response,
-                    changed = cancel.changed(), if !killer.started() => {
-                        if changed.is_ok() && *cancel.borrow() >= seq {
+                    changed = cancel.changed(), if listening => {
+                        listening = changed.is_ok();
+                        if listening && *cancel.borrow() >= seq {
                             killer.start();
                         }
                     }
@@ -513,8 +517,9 @@ impl Run<'_> {
         let outcome: Result<()> = loop {
             let frame = tokio::select! {
                 frame = body.frame() => frame,
-                changed = cancel.changed(), if !killer.started() => {
-                    if changed.is_ok() && *cancel.borrow() >= seq {
+                changed = cancel.changed(), if listening => {
+                    listening = changed.is_ok();
+                    if listening && *cancel.borrow() >= seq {
                         killer.start();
                     }
                     continue;
@@ -587,8 +592,8 @@ async fn send_all(events: &mpsc::Sender<Result<ExecEvent>>, out: Vec<ExecEvent>)
     true
 }
 
-/// `KILL QUERY` on a statement, again and again on connections of their own, until the
-/// statement's own request ends.
+/// `KILL QUERY` on a statement, a few times and each on a connection of its own, while the
+/// statement's own request has not ended.
 struct Killer {
     endpoint: Arc<Endpoint>,
     query_id: String,
@@ -610,8 +615,13 @@ impl Killer {
         self.started
     }
 
+    /// Nothing while the last one is still asking; once it has given up, it asks again.
     fn start(&mut self) {
-        if self.started {
+        if self
+            .task
+            .as_ref()
+            .is_some_and(|(task, _)| !task.is_finished())
+        {
             return;
         }
         self.started = true;
@@ -620,11 +630,12 @@ impl Killer {
         let sql = format!("KILL QUERY WHERE query_id = '{}' ASYNC", self.query_id);
         let (stop, mut stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let until = tokio::time::Instant::now() + KILL_FOR;
-            while tokio::time::Instant::now() < until {
+            let mut again = KILL_AGAIN_AFTER.into_iter();
+            loop {
                 let _ = send_alone(&endpoint, &[("default_format", FORMAT)], sql.clone()).await;
+                let Some(wait) = again.next() else { return };
                 tokio::select! {
-                    _ = tokio::time::sleep(KILL_EVERY) => {}
+                    _ = tokio::time::sleep(wait) => {}
                     _ = &mut stopped => return,
                 }
             }
