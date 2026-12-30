@@ -531,6 +531,144 @@ async fn a_statement_the_first_kills_did_not_stop_is_asked_slowly_and_stopped_la
     assert!(started.elapsed() < Duration::from_secs(30));
 }
 
+/// What a local port in front of the server does with the session's connection, the first one.
+/// Every other one is a `KILL QUERY`'s: once this is not `Passes`, it is counted and closed.
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    Passes,
+    /// Takes the server's answer and closes, without giving it.
+    LosesTheAnswer,
+    /// Stays open, and nothing goes through.
+    Dead,
+}
+
+async fn through_a_line() -> Option<(
+    Arc<dyn Connection>,
+    tokio::sync::watch::Sender<Line>,
+    Arc<std::sync::atomic::AtomicUsize>,
+)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (host, port) = addr("SPELAION_TEST_CLICKHOUSE")?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let local = listener.local_addr().unwrap().port();
+    let (line, now) = tokio::sync::watch::channel(Line::Passes);
+    let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = kills.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            if *now.borrow() != Line::Passes {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                continue;
+            }
+            let mut server = tokio::net::TcpStream::connect((host.as_str(), port))
+                .await
+                .unwrap();
+            let now = now.clone();
+            tokio::spawn(async move {
+                let (mut asked, mut answered) = (vec![0; 65_536], vec![0; 65_536]);
+                loop {
+                    tokio::select! {
+                        read = client.read(&mut asked) => match read {
+                            Ok(read) if read > 0 => server.write_all(&asked[..read]).await.unwrap(),
+                            _ => return,
+                        },
+                        read = server.read(&mut answered) => {
+                            let line = *now.borrow();
+                            match (line, read) {
+                                (Line::Passes, Ok(read)) if read > 0 => {
+                                    client.write_all(&answered[..read]).await.unwrap()
+                                }
+                                (Line::Dead, _) => std::future::pending().await,
+                                _ => return,
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let conn = ClickhouseDriver
+        .connect(&params("127.0.0.1".into(), local))
+        .await
+        .expect("connects through the port");
+    Some((Arc::from(conn), line, kills))
+}
+
+/// SDB-867: an `INSERT` that was done, whose answer was lost after a cancel, said "cancelled":
+/// whoever ran it again had its rows twice. A read says so still.
+#[tokio::test]
+async fn a_write_whose_answer_is_lost_after_a_cancel_says_the_connection_was_lost() {
+    let Some(direct) = connect().await else {
+        return;
+    };
+    let table = format!("sdb867_{}", std::process::id());
+    let create = format!("CREATE TABLE {table} (n UInt64) ENGINE = MergeTree ORDER BY n");
+    run(direct.as_ref(), &create).await.unwrap();
+    let insert = format!(
+        "INSERT INTO {table} SELECT number + sleepEachRow(0.5) FROM numbers(2) SETTINGS max_block_size = 1"
+    );
+    let read = "SELECT sum(sleepEachRow(0.5)) FROM numbers(2) SETTINGS max_block_size = 1";
+    for (sql, writes) in [(insert.as_str(), true), (read, false)] {
+        let (conn, line, _) = through_a_line().await.unwrap();
+        let cancel = conn.cancel_handle();
+        let (outcome, ()) = tokio::join!(run(conn.as_ref(), sql), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            line.send_replace(Line::LosesTheAnswer);
+            cancel.cancel().await.unwrap();
+        });
+        match outcome {
+            Err(DriverError::Connection(message)) if writes => {
+                assert!(message.contains("may have been done"), "{message}");
+            }
+            Err(DriverError::Cancelled) if !writes => {}
+            other => panic!("{sql}: {other:?}"),
+        }
+        assert!(conn.is_closed(), "{sql}");
+    }
+    let (_, rows) = query(direct.as_ref(), &format!("SELECT count() FROM {table}")).await;
+    assert_eq!(rows[0][0].to_string(), "2", "the INSERT was done");
+    run(direct.as_ref(), &format!("DROP TABLE {table}"))
+        .await
+        .unwrap();
+}
+
+/// SDB-867: with the statement's own connection dead and nobody waiting for it any more, the
+/// `KILL`s went on until the program ended.
+#[tokio::test]
+async fn a_dead_connection_that_nobody_waits_for_is_not_killed_for_ever() {
+    let Some((conn, line, kills)) = through_a_line().await else {
+        return;
+    };
+    let cancel = conn.cancel_handle();
+    let task = tokio::spawn(async move {
+        let _ = run(
+            conn.as_ref(),
+            "SELECT sleepEachRow(1) FROM numbers(3) SETTINGS max_block_size = 1",
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    line.send_replace(Line::Dead);
+    cancel.cancel().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    task.abort();
+    drop(cancel);
+    let count = || kills.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(count() >= 2, "asked {} times", count());
+    tokio::time::sleep(ABANDONED).await;
+    let asked = count();
+    // One every 5 seconds, when it goes on.
+    tokio::time::sleep(Duration::from_millis(6000)).await;
+    assert_eq!(count(), asked);
+}
+
+/// What the driver waits for a statement that nobody wants, and a little more.
+const ABANDONED: Duration = Duration::from_millis(10_500);
+
 /// SDB-359: a result nobody reads any more (an agent's read past its row cap) is stopped, and
 /// the statement sent right after it on the same session runs. The server keeps the session
 /// locked until it has ended the stopped request; the next one must not be refused for it

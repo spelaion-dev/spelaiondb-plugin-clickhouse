@@ -71,7 +71,7 @@ const KILL_AGAIN_AFTER: [Duration; 5] = [
 ];
 const THEN_EVERY: Duration = Duration::from_secs(5);
 
-/// The most a stopped statement's answer is read for, once nobody wants it.
+/// The most a stopped statement's answer is waited for, once nobody wants it.
 const ABANDONED_FOR: Duration = Duration::from_secs(10);
 
 /// The most an internal query's result may take.
@@ -490,6 +490,11 @@ impl Run<'_> {
                             killer.start();
                         }
                     }
+                    () = nobody_waits(&events, killer.started() && !listening) => {
+                        killer.stop();
+                        self.closed.store(true, Ordering::SeqCst);
+                        return;
+                    }
                 }
             }
         };
@@ -498,7 +503,11 @@ impl Run<'_> {
             Err(e) => {
                 killer.stop();
                 mark_lost(&e, self.closed);
-                let e = if killer.started() { cancelled_or(e) } else { e };
+                let e = if killer.started() {
+                    cancelled_or(e, sql)
+                } else {
+                    e
+                };
                 let _ = started.send(Err(e));
                 return;
             }
@@ -528,6 +537,11 @@ impl Run<'_> {
                         killer.start();
                     }
                     continue;
+                }
+                () = nobody_waits(&events, killer.started() && !listening) => {
+                    killer.stop();
+                    self.closed.store(true, Ordering::SeqCst);
+                    return;
                 }
             };
             match frame {
@@ -573,19 +587,51 @@ impl Run<'_> {
             }
             Err(e) => {
                 mark_lost(&e, self.closed);
-                let e = if killer.started() { cancelled_or(e) } else { e };
+                let e = if killer.started() {
+                    cancelled_or(e, sql)
+                } else {
+                    e
+                };
                 let _ = events.send(Err(e)).await;
             }
         }
     }
 }
 
-/// After a cancel, a lost or cut-off answer is the cancel.
-fn cancelled_or(error: DriverError) -> DriverError {
+/// After a cancel, a read's lost or cut-off answer is the cancel. Any other statement may have been
+/// done: "cancelled" would have the person run it again (SpelaionDB's SDB-867).
+fn cancelled_or(error: DriverError, sql: &str) -> DriverError {
     match error {
-        DriverError::Connection(_) | DriverError::Cancelled => DriverError::Cancelled,
+        DriverError::Connection(_) if only_reads(sql) => DriverError::Cancelled,
+        DriverError::Connection(message) => DriverError::Connection(format!(
+            "{message}. The statement was being cancelled, and may have been done all the same"
+        )),
         other => other,
     }
+}
+
+/// Whether a statement only reads, by its first word. One that starts otherwise, with a comment or
+/// a `WITH` say, may write.
+fn only_reads(sql: &str) -> bool {
+    const READS: [&str; 6] = ["select", "show", "describe", "desc", "explain", "exists"];
+    let sql = sql.trim_start();
+    let end = sql
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(sql.len());
+    READS
+        .iter()
+        .any(|word| sql[..end].eq_ignore_ascii_case(word))
+}
+
+/// Ends [`ABANDONED_FOR`] after nobody reads a killed statement's result, with its connection
+/// `gone`: if the network lost the request with no notice, its answer never comes, and the `KILL`s
+/// would go on until the program ends (SpelaionDB's SDB-867).
+async fn nobody_waits(events: &mpsc::Sender<Result<ExecEvent>>, gone: bool) {
+    if !gone {
+        std::future::pending::<()>().await;
+    }
+    events.closed().await;
+    tokio::time::sleep(ABANDONED_FOR).await;
 }
 
 async fn send_all(events: &mpsc::Sender<Result<ExecEvent>>, out: Vec<ExecEvent>) -> bool {
@@ -598,7 +644,7 @@ async fn send_all(events: &mpsc::Sender<Result<ExecEvent>>, out: Vec<ExecEvent>)
 }
 
 /// `KILL QUERY` on a statement, further and further apart and each on a connection of its own,
-/// until the statement's own request ends.
+/// until the statement's own request ends, or nobody waits for it ([`nobody_waits`]).
 struct Killer {
     endpoint: Arc<Endpoint>,
     query_id: String,
